@@ -543,9 +543,14 @@ app.post("/api/auth/register", async (req, res) => {
       });
       
       if (profileError) {
-        await cleanupRegistration(createdUserId);
-        return res.status(500).json({ success: false, message: "Unable to create customer profile", error: profileError.message });
-      }
+  console.error("PROFILE ERROR:", profileError);
+  await cleanupRegistration(createdUserId);
+  return res.status(500).json({
+    success: false,
+    message: "Unable to create customer profile: " + profileError.message,
+    error: profileError.message
+  });
+}
 
       const { error: addressError } = await supabase.from("customer_addresses").insert({ user_id: createdUserId, country: cleanCountry, state: cleanState, city: cleanCity, house_address: cleanAddress });
       if (addressError) {
