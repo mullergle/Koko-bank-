@@ -24,43 +24,44 @@ if (!process.env.SUPABASE_SERVICE_ROLE_KEY) {
 console.log("SERVICE ROLE KEY LOADED:", !!process.env.SUPABASE_SERVICE_ROLE_KEY);
 
 /* =====================================================
-   ROTATING CODES (IMF / TAX / COT)
+   ROTATING CODES (IMF / TAX / COT) — ALL 3 ROTATE 2H
 ===================================================== */
 
-const IMF_ROTATION_MS = 2 * 60 * 60 * 1000; // 2 hours
+const CODE_ROTATION_MS = 2 * 60 * 60 * 1000; // 2 hours
 
 const codeStore = {
   imf: null,
   tax: null,
   cot: null,
-  imfExpiresAt: 0,
+  expiresAt: 0,
+  require: { imf: true, tax: false, cot: false },
 };
 
-function generateIMF() {
-  return crypto.randomInt(100000, 1000000).toString(); // 6-digit code
+function generate6Digit() {
+  return crypto.randomInt(100000, 1000000).toString();
 }
-function generateTaxCode() {
-  return "TAX-" + crypto.randomBytes(3).toString("hex").toUpperCase();
+
+function rotateAllCodes() {
+  codeStore.imf = generate6Digit();
+  codeStore.tax = generate6Digit();
+  codeStore.cot = generate6Digit();
+  codeStore.expiresAt = Date.now() + CODE_ROTATION_MS;
+  console.log("[CODES] Rotated IMF/TAX/COT. Next rotation:", new Date(codeStore.expiresAt).toISOString());
 }
-function generateCotCode() {
-  return "COT-" + crypto.randomBytes(3).toString("hex").toUpperCase();
+
+function ensureCodesFresh() {
+  if (!codeStore.imf || !codeStore.tax || !codeStore.cot || Date.now() >= codeStore.expiresAt) {
+    rotateAllCodes();
+  }
 }
-function rotateIMF() {
-  codeStore.imf = generateIMF();
-  codeStore.imfExpiresAt = Date.now() + IMF_ROTATION_MS;
-  console.log("[IMF] Rotated. Next rotation:", new Date(codeStore.imfExpiresAt).toISOString());
-  return codeStore.imf;
-}
+
 function getCurrentIMF() {
-  if (!codeStore.imf || Date.now() >= codeStore.imfExpiresAt) rotateIMF();
+  ensureCodesFresh();
   return codeStore.imf;
 }
 
-if (!codeStore.tax) codeStore.tax = generateTaxCode();
-if (!codeStore.cot) codeStore.cot = generateCotCode();
-
-rotateIMF();
-setInterval(rotateIMF, IMF_ROTATION_MS);
+rotateAllCodes();
+setInterval(rotateAllCodes, CODE_ROTATION_MS);
 
 /* =====================================================
    MIDDLEWARE
@@ -258,15 +259,16 @@ async function authenticateAdmin(req, res, next) {
 
 app.get("/api/admin/codes", authenticateAdmin, async (req, res) => {
   try {
-    const imf = getCurrentIMF();
+    ensureCodesFresh();
     return res.json({
       success: true,
       codes: {
-        imf,
+        imf: codeStore.imf,
         tax: codeStore.tax,
         cot: codeStore.cot,
-        imf_rotates_at: new Date(codeStore.imfExpiresAt).toISOString(),
-        imf_rotates_in_ms: Math.max(0, codeStore.imfExpiresAt - Date.now())
+        imf_rotates_at: new Date(codeStore.expiresAt).toISOString(),
+        imf_rotates_in_ms: Math.max(0, codeStore.expiresAt - Date.now()),
+        require: codeStore.require
       }
     });
   } catch (error) {
@@ -276,20 +278,38 @@ app.get("/api/admin/codes", authenticateAdmin, async (req, res) => {
 
 app.post("/api/admin/codes/regenerate", authenticateAdmin, async (req, res) => {
   try {
-    const newImf = rotateIMF();
+    const { imf, tax, cot, require_imf, require_tax, require_cot } = req.body || {};
+
+    if (/^\d{6}$/.test(String(imf || "").trim())) {
+      codeStore.imf = String(imf).trim();
+      codeStore.expiresAt = Date.now() + CODE_ROTATION_MS;
+    } else {
+      rotateAllCodes();
+    }
+
+    if (/^\d{6}$/.test(String(tax || "").trim())) codeStore.tax = String(tax).trim();
+    if (/^\d{6}$/.test(String(cot || "").trim())) codeStore.cot = String(cot).trim();
+
+    codeStore.require = {
+      imf: require_imf !== undefined ? !!require_imf : codeStore.require.imf,
+      tax: require_tax !== undefined ? !!require_tax : codeStore.require.tax,
+      cot: require_cot !== undefined ? !!require_cot : codeStore.require.cot,
+    };
+
     return res.json({
       success: true,
-      message: "IMF code regenerated",
+      message: "Codes saved",
       codes: {
-        imf: newImf,
+        imf: codeStore.imf,
         tax: codeStore.tax,
         cot: codeStore.cot,
-        imf_rotates_at: new Date(codeStore.imfExpiresAt).toISOString(),
-        imf_rotates_in_ms: IMF_ROTATION_MS
+        imf_rotates_at: new Date(codeStore.expiresAt).toISOString(),
+        imf_rotates_in_ms: Math.max(0, codeStore.expiresAt - Date.now()),
+        require: codeStore.require
       }
     });
   } catch (error) {
-    return res.status(500).json({ success: false, message: "Unable to regenerate IMF" });
+    return res.status(500).json({ success: false, message: "Unable to save codes" });
   }
 });
 
@@ -543,14 +563,10 @@ app.post("/api/auth/register", async (req, res) => {
       });
       
       if (profileError) {
-  console.error("PROFILE ERROR:", profileError);
-  await cleanupRegistration(createdUserId);
-  return res.status(500).json({
-    success: false,
-    message: "Unable to create customer profile: " + profileError.message,
-    error: profileError.message
-  });
-}
+        console.error("PROFILE ERROR:", profileError);
+        await cleanupRegistration(createdUserId);
+        return res.status(500).json({ success: false, message: "Unable to create customer profile: " + profileError.message, error: profileError.message });
+      }
 
       const { error: addressError } = await supabase.from("customer_addresses").insert({ user_id: createdUserId, country: cleanCountry, state: cleanState, city: cleanCity, house_address: cleanAddress });
       if (addressError) {
@@ -1097,7 +1113,7 @@ app.post("/api/transfers", authenticate, async (req, res) => {
     }
 });
 
-/* ---------- IMF CODE VERIFICATION (NEW) ---------- */
+/* ---------- IMF CODE VERIFICATION ---------- */
 
 app.post("/api/transfers/imf", authenticate, async (req, res) => {
     try {
@@ -1153,7 +1169,6 @@ app.post("/api/transfers/verify", authenticate, async (req, res) => {
       if (transferError || !transfer) return res.status(404).json({ success: false, message: "Transfer not found" });
       if (transfer.status !== "pending") return res.status(400).json({ success: false, message: "This transfer is no longer awaiting verification" });
 
-      /* ---- Require IMF step first ---- */
       if (!transfer.imf_verified_at) {
         return res.status(400).json({ success: false, message: "Please enter the IMF code first" });
       }
@@ -1223,13 +1238,12 @@ app.post("/api/transfers/verify", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   CARDS - ISSUE NEW CARD (Custom Request)
+   CARDS - ISSUE NEW CARD
 ===================================================== */
 app.post("/api/cards/issue", authenticate, async (req, res) => {
     try {
         const userId = req.user.id;
         const { card_type, card_name, fee, initial_deposit } = req.body || {};
-        
         const depositAmount = Number(initial_deposit);
         const cardFee = Number(fee);
 
@@ -1237,26 +1251,11 @@ app.post("/api/cards/issue", authenticate, async (req, res) => {
             return res.status(400).json({ success: false, message: "Invalid initial deposit amount" });
         }
 
-        const { data: account, error: accountError } = await supabase
-            .from("accounts")
-            .select("*")
-            .eq("user_id", userId)
-            .eq("account_type", "checking")
-            .maybeSingle();
+        const { data: account, error: accountError } = await supabase.from("accounts").select("*").eq("user_id", userId).eq("account_type", "checking").maybeSingle();
+        if (accountError || !account) return res.status(404).json({ success: false, message: "Checking account not found" });
 
-        if (accountError || !account) {
-            return res.status(404).json({ success: false, message: "Checking account not found" });
-        }
-
-        const { data: balance, error: balanceError } = await supabase
-            .from("account_balances")
-            .select("*")
-            .eq("account_id", account.id)
-            .maybeSingle();
-
-        if (balanceError || !balance) {
-            return res.status(404).json({ success: false, message: "Account balance not found" });
-        }
+        const { data: balance, error: balanceError } = await supabase.from("account_balances").select("*").eq("account_id", account.id).maybeSingle();
+        if (balanceError || !balance) return res.status(404).json({ success: false, message: "Account balance not found" });
 
         const currentBalance = Number(balance.available_balance);
         const totalDeduction = depositAmount + cardFee;
@@ -1281,15 +1280,9 @@ app.post("/api/cards/issue", authenticate, async (req, res) => {
             balance: depositAmount
         }).select().single();
 
-        if (cardError) {
-            console.error("CARD ISSUE ERROR:", cardError);
-            return res.status(500).json({ success: false, message: "Failed to create card record" });
-        }
+        if (cardError) return res.status(500).json({ success: false, message: "Failed to create card record" });
 
-        await supabase.from("account_balances").update({ 
-            available_balance: currentBalance - totalDeduction,
-            updated_at: new Date().toISOString()
-        }).eq("account_id", account.id);
+        await supabase.from("account_balances").update({ available_balance: currentBalance - totalDeduction, updated_at: new Date().toISOString() }).eq("account_id", account.id);
 
         await supabase.from("transactions").insert({
             user_id: userId,
@@ -1310,18 +1303,10 @@ app.post("/api/cards/issue", authenticate, async (req, res) => {
                 message: `Your ${card_name || "new card"} has been successfully issued and will arrive in 15 business days. $${depositAmount.toFixed(2)} has been loaded onto it.`,
                 type: "transaction"
             });
-        } catch (notifError) {
-            console.error("Notification error:", notifError);
-        }
+        } catch (notifError) { console.error("Notification error:", notifError); }
 
-        return res.status(201).json({
-            success: true,
-            message: "Card issued successfully",
-            card: newCard
-        });
-
+        return res.status(201).json({ success: true, message: "Card issued successfully", card: newCard });
     } catch (error) {
-        console.error("CARD ISSUE EXCEPTION:", error);
         return res.status(500).json({ success: false, message: "Unable to issue card. Internal server error." });
     }
 });
@@ -1535,7 +1520,7 @@ app.put("/api/admin/users/:id/balances", authenticateAdmin, async (req, res) => 
 });
 
 /* =====================================================
-   ADMIN — UPDATE USER PROFILE PHOTO (ADMIN ONLY)
+   ADMIN — UPDATE USER PROFILE PHOTO
 ===================================================== */
 
 app.post("/api/admin/users/:id/photo", authenticateAdmin, async (req, res) => {
@@ -1543,61 +1528,29 @@ app.post("/api/admin/users/:id/photo", authenticateAdmin, async (req, res) => {
     const userId = req.params.id;
     const { image } = req.body || {};
 
-    if (!image || typeof image !== "string") {
-      return res.status(400).json({ success: false, message: "Profile photo is required" });
-    }
+    if (!image || typeof image !== "string") return res.status(400).json({ success: false, message: "Profile photo is required" });
 
     const match = image.match(/^data:(image\/jpeg|image\/jpg|image\/png|image\/webp);base64,([A-Za-z0-9+/=]+)$/);
-    if (!match) {
-      return res.status(400).json({ success: false, message: "Invalid profile photo format" });
-    }
+    if (!match) return res.status(400).json({ success: false, message: "Invalid profile photo format" });
 
     const extMap = { "image/jpeg": "jpg", "image/jpg": "jpg", "image/png": "png", "image/webp": "webp" };
     const ext = extMap[match[1]];
     const contentType = match[1] === "image/jpg" ? "image/jpeg" : match[1];
 
     const imageBuffer = Buffer.from(match[2], "base64");
-    if (!imageBuffer.length) {
-      return res.status(400).json({ success: false, message: "Profile photo is empty" });
-    }
-    if (imageBuffer.length > PROFILE_PHOTO_MAX_BYTES) {
-      return res.status(400).json({ success: false, message: "Profile photo must be smaller than 1.5MB" });
-    }
+    if (!imageBuffer.length) return res.status(400).json({ success: false, message: "Profile photo is empty" });
+    if (imageBuffer.length > PROFILE_PHOTO_MAX_BYTES) return res.status(400).json({ success: false, message: "Profile photo must be smaller than 1.5MB" });
 
-    const { data: target, error: targetError } = await supabase
-      .from("profiles")
-      .select("id, is_admin, avatar_path")
-      .eq("id", userId)
-      .maybeSingle();
-
-    if (targetError || !target) {
-      return res.status(404).json({ success: false, message: "User not found" });
-    }
-    if (isAdminValue(target.is_admin)) {
-      return res.status(403).json({ success: false, message: "Photos can only be set for customers here" });
-    }
+    const { data: target, error: targetError } = await supabase.from("profiles").select("id, is_admin, avatar_path").eq("id", userId).maybeSingle();
+    if (targetError || !target) return res.status(404).json({ success: false, message: "User not found" });
+    if (isAdminValue(target.is_admin)) return res.status(403).json({ success: false, message: "Photos can only be set for customers here" });
 
     const avatarPath = `${userId}/avatar-${Date.now()}.${ext}`;
-    const { error: uploadError } = await supabase.storage
-      .from(PROFILE_PHOTO_BUCKET)
-      .upload(avatarPath, imageBuffer, {
-        contentType,
-        cacheControl: "31536000",
-        upsert: false
-      });
+    const { error: uploadError } = await supabase.storage.from(PROFILE_PHOTO_BUCKET).upload(avatarPath, imageBuffer, { contentType, cacheControl: "31536000", upsert: false });
+    if (uploadError) return res.status(500).json({ success: false, message: "Unable to upload photo: " + uploadError.message });
 
-    if (uploadError) {
-      console.error("ADMIN PHOTO UPLOAD ERROR:", uploadError);
-      return res.status(500).json({ success: false, message: "Unable to upload photo: " + uploadError.message });
-    }
-
-    const { error: profileUpdateError } = await supabase
-      .from("profiles")
-      .update({ avatar_path: avatarPath })
-      .eq("id", userId);
-
+    const { error: profileUpdateError } = await supabase.from("profiles").update({ avatar_path: avatarPath }).eq("id", userId);
     if (profileUpdateError) {
-      console.error("ADMIN PHOTO PROFILE UPDATE ERROR:", profileUpdateError);
       await supabase.storage.from(PROFILE_PHOTO_BUCKET).remove([avatarPath]);
       return res.status(500).json({ success: false, message: "Could not save photo: " + profileUpdateError.message });
     }
@@ -1606,13 +1559,8 @@ app.post("/api/admin/users/:id/photo", authenticateAdmin, async (req, res) => {
       try { await supabase.storage.from(PROFILE_PHOTO_BUCKET).remove([target.avatar_path]); } catch (e) { console.error(e); }
     }
 
-    return res.json({
-      success: true,
-      message: "Profile photo updated successfully",
-      avatar_url: await getProfileAvatarUrl(avatarPath)
-    });
+    return res.json({ success: true, message: "Profile photo updated successfully", avatar_url: await getProfileAvatarUrl(avatarPath) });
   } catch (error) {
-    console.error("ADMIN PHOTO EXCEPTION:", error);
     return res.status(500).json({ success: false, message: "Unable to update profile photo" });
   }
 });
@@ -1648,11 +1596,8 @@ async function handleAdminDeposit(req, res) {
     const accountList = accounts || [];
     let targetAccount = null;
 
-    if (type === "checking") {
-      targetAccount = accountList.find(a => String(a.account_type || "").toLowerCase() === "checking");
-    } else if (type === "savings") {
-      targetAccount = accountList.find(a => ["savings", "saving"].includes(String(a.account_type || "").toLowerCase()));
-    }
+    if (type === "checking") targetAccount = accountList.find(a => String(a.account_type || "").toLowerCase() === "checking");
+    else if (type === "savings") targetAccount = accountList.find(a => ["savings", "saving"].includes(String(a.account_type || "").toLowerCase()));
 
     if (!targetAccount) return res.status(404).json({ success: false, message: `${type} account not found for this user` });
 
@@ -1678,14 +1623,11 @@ async function handleAdminDeposit(req, res) {
     const { data: savedTransaction, error: txError } = await supabase.from("transactions").insert(transactionRow).select().single();
 
     if (txError) {
-      console.error("ADMIN DEPOSIT TX INSERT ERROR:", txError);
       if (txError.message.includes("account_number")) {
           delete transactionRow.account_number;
           const { data: retryTx, error: retryError } = await supabase.from("transactions").insert(transactionRow).select().single();
           if (retryError) return res.status(500).json({ success: false, message: "Unable to save deposit receipt: " + retryError.message });
-          
           try { await supabase.from("notifications").insert({ user_id: userId, title: "Deposit Received", message: `${formatMoneyServer(depositAmount)} was deposited into your ${type} account by ${depositorName}. Ref: ${reference}`, type: "transaction" }); } catch (e) {}
-
           return res.status(201).json({ success: true, message: "Deposit recorded successfully", reference: reference, transaction: retryTx });
       }
       return res.status(500).json({ success: false, message: "Unable to save deposit receipt: " + txError.message, error: txError.message });
@@ -1792,5 +1734,5 @@ app.use((error, req, res, next) => {
 
 app.listen(PORT, async () => {
   await ensurePhotoBucket();
-  console.log(`koko Money Bank API running on port ${PORT}`);
+  console.log(`West Money Bank API running on port ${PORT}`);
 });
